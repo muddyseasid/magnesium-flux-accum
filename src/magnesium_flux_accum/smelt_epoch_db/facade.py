@@ -13,6 +13,7 @@ from .dto import (
     AuditTrailView,
     EpochNotFoundError,
     HearthSnapshotRecord,
+    QuarantineEventRecord,
     SmeltEpochRule,
     TapCommitReceipt,
     VersionConflictError,
@@ -60,6 +61,23 @@ class SmeltEpochDbService:
                 "snapshot_id INTEGER PRIMARY KEY AUTOINCREMENT, epoch_version INTEGER NOT NULL, "
                 "hearth_id TEXT NOT NULL, sample_count INTEGER NOT NULL, grad_json TEXT NOT NULL, "
                 "digest TEXT NOT NULL, created_at_ms INTEGER NOT NULL, "
+                "FOREIGN KEY(epoch_version) REFERENCES smelt_epochs(epoch_version))"
+            )
+            cur.execute(
+                "CREATE TABLE IF NOT EXISTS hearth_quarantine ("
+                "epoch_version INTEGER NOT NULL, hearth_id TEXT NOT NULL, "
+                "status TEXT NOT NULL, reason_code TEXT NOT NULL, state_json TEXT NOT NULL, "
+                "updated_at_ms INTEGER NOT NULL, PRIMARY KEY(epoch_version, hearth_id), "
+                "FOREIGN KEY(epoch_version) REFERENCES smelt_epochs(epoch_version))"
+            )
+            cur.execute(
+                "CREATE TABLE IF NOT EXISTS quarantine_events ("
+                "event_id INTEGER PRIMARY KEY AUTOINCREMENT, epoch_version INTEGER NOT NULL, "
+                "hearth_id TEXT NOT NULL, event_type TEXT NOT NULL, reason_code TEXT NOT NULL, "
+                "oxide_ppm REAL, peak_oxide_ppm REAL NOT NULL DEFAULT 0, "
+                "clean_streak INTEGER NOT NULL DEFAULT 0, clean_required INTEGER NOT NULL DEFAULT 0, "
+                "commit_key TEXT NOT NULL DEFAULT '', watermark_ms INTEGER NOT NULL DEFAULT 0, "
+                "detail_json TEXT NOT NULL DEFAULT '{}', created_at_ms INTEGER NOT NULL, "
                 "FOREIGN KEY(epoch_version) REFERENCES smelt_epochs(epoch_version))"
             )
 
@@ -286,6 +304,114 @@ class SmeltEpochDbService:
             )
         return HearthSnapshotRecord(epoch_version, hearth_id, sample_count, grad_vector, digest, now_ms)
 
+    def upsert_quarantine_state(
+        self,
+        epoch_version: int,
+        hearth_id: str,
+        status: str,
+        reason_code: str,
+        state_payload: dict[str, Any],
+        updated_at_ms: int = 0,
+    ) -> None:
+        """Atomically insert or replace the durable quarantine state of a hearth."""
+        now_ms = updated_at_ms or self._now_ms()
+        with self._immediate_tx() as cur:
+            cur.execute(
+                "INSERT INTO hearth_quarantine (epoch_version, hearth_id, status, reason_code, state_json, updated_at_ms) "
+                "VALUES (?,?,?,?,?,?) "
+                "ON CONFLICT(epoch_version, hearth_id) DO UPDATE SET "
+                "status=excluded.status, reason_code=excluded.reason_code, "
+                "state_json=excluded.state_json, updated_at_ms=excluded.updated_at_ms",
+                (
+                    epoch_version,
+                    hearth_id,
+                    status,
+                    reason_code,
+                    json.dumps(state_payload, sort_keys=True, ensure_ascii=False),
+                    now_ms,
+                ),
+            )
+
+    def load_quarantine_states(self, epoch_version: int) -> list[dict[str, Any]]:
+        """Load all persisted quarantine state dicts for one refining epoch."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT state_json FROM hearth_quarantine WHERE epoch_version = ? "
+                "ORDER BY hearth_id ASC",
+                (epoch_version,),
+            ).fetchall()
+        return [json.loads(str(row["state_json"])) for row in rows]
+
+    def record_quarantine_event(
+        self,
+        epoch_version: int,
+        hearth_id: str,
+        event_type: str,
+        reason_code: str,
+        oxide_ppm: float | None,
+        peak_oxide_ppm: float,
+        clean_streak: int,
+        clean_required: int,
+        commit_key: str = "",
+        watermark_ms: int = 0,
+        detail: dict[str, Any] | None = None,
+        created_at_ms: int = 0,
+    ) -> QuarantineEventRecord:
+        """Append an immutable quarantine lifecycle audit event."""
+        now_ms = created_at_ms or self._now_ms()
+        detail_json = json.dumps(detail or {}, sort_keys=True, ensure_ascii=False)
+        with self._immediate_tx() as cur:
+            cur.execute(
+                "INSERT INTO quarantine_events (epoch_version, hearth_id, event_type, reason_code, "
+                "oxide_ppm, peak_oxide_ppm, clean_streak, clean_required, commit_key, watermark_ms, "
+                "detail_json, created_at_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    epoch_version,
+                    hearth_id,
+                    event_type,
+                    reason_code,
+                    oxide_ppm,
+                    peak_oxide_ppm,
+                    clean_streak,
+                    clean_required,
+                    commit_key,
+                    watermark_ms,
+                    detail_json,
+                    now_ms,
+                ),
+            )
+            event_id = int(cur.execute("SELECT last_insert_rowid() AS id").fetchone()["id"])
+        return QuarantineEventRecord(
+            event_id, epoch_version, hearth_id, event_type, reason_code,
+            oxide_ppm, peak_oxide_ppm, clean_streak, clean_required,
+            commit_key, watermark_ms, detail_json, now_ms,
+        )
+
+    def fetch_quarantine_events(self, limit: int = 50) -> tuple[QuarantineEventRecord, ...]:
+        """Return recent quarantine audit events newest-first."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM quarantine_events ORDER BY event_id DESC LIMIT ?", (limit,)
+            ).fetchall()
+        return tuple(
+            QuarantineEventRecord(
+                int(r["event_id"]),
+                int(r["epoch_version"]),
+                str(r["hearth_id"]),
+                str(r["event_type"]),
+                str(r["reason_code"]),
+                float(r["oxide_ppm"]) if r["oxide_ppm"] is not None else None,
+                float(r["peak_oxide_ppm"]),
+                int(r["clean_streak"]),
+                int(r["clean_required"]),
+                str(r["commit_key"]),
+                int(r["watermark_ms"]),
+                str(r["detail_json"]),
+                int(r["created_at_ms"]),
+            )
+            for r in rows
+        )
+
     def fetch_audit_trail(self, limit: int = 50) -> AuditTrailView:
         """Return recent epochs, batch commits, and hearth snapshots for diagnostics."""
         with self._lock:
@@ -296,6 +422,13 @@ class SmeltEpochDbService:
             ).fetchall()
             snap_rows = self._conn.execute(
                 "SELECT * FROM hearth_snapshots ORDER BY snapshot_id DESC LIMIT ?", (limit,)
+            ).fetchall()
+            event_rows = self._conn.execute(
+                "SELECT * FROM quarantine_events ORDER BY event_id DESC LIMIT ?", (limit,)
+            ).fetchall()
+            qstate_rows = self._conn.execute(
+                "SELECT state_json FROM hearth_quarantine WHERE epoch_version = ? ORDER BY hearth_id ASC",
+                (active_rule.epoch_version,),
             ).fetchall()
 
         snaps = tuple(
@@ -309,11 +442,32 @@ class SmeltEpochDbService:
             )
             for r in snap_rows
         )
+        events = tuple(
+            QuarantineEventRecord(
+                int(r["event_id"]),
+                int(r["epoch_version"]),
+                str(r["hearth_id"]),
+                str(r["event_type"]),
+                str(r["reason_code"]),
+                float(r["oxide_ppm"]) if r["oxide_ppm"] is not None else None,
+                float(r["peak_oxide_ppm"]),
+                int(r["clean_streak"]),
+                int(r["clean_required"]),
+                str(r["commit_key"]),
+                int(r["watermark_ms"]),
+                str(r["detail_json"]),
+                int(r["created_at_ms"]),
+            )
+            for r in event_rows
+        )
+        qstates = tuple(json.loads(str(r["state_json"])) for r in qstate_rows)
         return AuditTrailView(
             active_rule=active_rule,
             epoch_history=tuple(self._row_to_rule(r) for r in epoch_rows),
             commits=tuple(self._row_to_commit(r) for r in commit_rows),
             snapshots=snaps,
+            quarantine_events=events,
+            quarantine_states=qstates,
         )
 
     def close(self) -> None:

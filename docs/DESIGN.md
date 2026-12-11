@@ -48,9 +48,19 @@ dross_assay_scaler    oxide_burst_gate           |
 
 `dross_assay_scaler` 在计算批内均值与方差前，先选取首条有效记录（或按规范键最小的有效记录）的指标值作为平移锚点，将所有数值减去该锚点后再以高精度十进制累积一阶与二阶中心矩，彻底消除高基线数值相减导致的有效位丢失。当有效样本数为 0 或方差低于极小阈值时，直接返回 0.0 中性标准化结果，防止除零或非有限值扩散。
 
-### 3.3 极端氧化突增门控
+### 3.3 极端氧化突增门控与持久化炉膛隔离生命周期
 
-`oxide_burst_gate` 根据当前激活规则 `SmeltEpochRule` 计算每个有效样本的夹杂突增风险分。归一化权重阶段先减去批内有效最大有限分值，并对极小负偏移进行下界截断，再计算指数权重与归一化系数，从而在极端分值区间内完全消除上溢与全零下溢；同时依据 `oxide_alert_ceiling` 对异常炉膛生成隔离裁决。
+`oxide_burst_gate` 根据当前激活规则 `SmeltEpochRule` 计算每个有效样本的夹杂突增风险分。归一化权重阶段先减去批内有效最大有限分值，并对极小负偏移进行下界截断，再计算指数权重与归一化系数，从而在极端分值区间内完全消除上溢与全零下溢；同时依据 `oxide_alert_ceiling` 对异常炉膛生成批内隔离裁决。
+
+批内裁决只描述“本批看到了什么”，跨批次的告警粘性与复产策略由同包子包中的 `HearthQuarantineManager`（`QuarantinePolicy`）承担，状态为每个 `(epoch_version, hearth_id)` 维护一组定长计数器（状态、峰值、越限样本数、连续清洁读数、首次/末次告警时间、放行次数、最近裁决码），不缓存任何原始样本：
+
+- **触发**：任一有效读数 `oxide_ppm > ceiling` 立即 `ACTIVE → QUARANTINED`，当批即把该炉膛全部记录排除出缩放拟合与分片归约（缩放仅拟合在役炉膛），因此回执配比与“其余炉膛整批计算”共用同一统计锚点与定点归约，digest 逐位一致。
+- **保持**：后续批次缺少该炉膛样本时产生 `hearth_sample_missing_hold`；空批或仅清炉/掩码记录产生 `empty_or_purge_batch_no_evidence`；两种情况都不推进清洁计数，隔离集合原样进入回执与 `GET /state`。
+- **放行（迟滞 + 确认）**：默认要求连续 2 个读数 `≤ recovery_ceiling = ceiling × 0.9`（可注入 `QuarantinePolicy` 覆盖）才 `QUARANTINED → ACTIVE`；`(recovery_ceiling, ceiling]` 迟滞区间读数清零 streak，隔离期内再次越限立即重置并写 `quarantine_reaffirmed`。这在“复产过早再超标”与“等待过久耽误除渣”之间给出可配置的确定性折衷。
+- **可解释回执**：每次观察产出 `QuarantineDecision`（稳定 `reason_code` + 中文 `explanation` + 进度 `clean_streak/clean_required`），随批次回执 `quarantine` 块返回，并把状态 upsert 到 SQLite `hearth_quarantine` 表、把 `quarantine_started/reaffirmed/held/released` 事件追加到 `quarantine_events` 表。协调器启动时按激活代际装载状态，因此进程中断重启后告警不丢；清炉空批在状态机层即被判定为无证据，不可能解除告警。隔离状态按代际分表主键，换版/回滚经 `_sync_epoch_isolation` 切换到目标代际的持久视图。
+- **乱序补齐等价**：`AlloyEquivProbeService.run_quarantine_backfill_parity` 以完整规范证据集导出的隔离集合为参考，把同一数据集分别按规范微批、随机乱序分块、尖峰最后补齐、按炉膛分片、单批乱序回放；缩放矩跨块精确合并、24 位定点归约满足结合/交换律，五条路径的梯度、权重、均值与 digest 与整批参考严格一致（容差 `1e-12`，digest 相同）。该探针与 `bench` 共用流式归约内核，隔离逻辑只增加炉膛级 O(1) 状态更新，不引入样本缓存或二次方结构。
+
+协调器在归约层维护两条视图：`_hearth_accs` 是所有已提交分片的原始可逆账本（撤回仍按定点减法精确回退，`fault-replay` 的 digest 不变量保持）；批次回执与 `GET /state` 的 `merged_summary`/`hearth_snapshots` 则按当前持久隔离集合过滤，使“告警炉膛拉偏全炉配比”在累计口径上也被消除。
 
 ### 3.4 规则代际跨模块传播与回滚隔离
 
@@ -65,4 +75,4 @@ dross_assay_scaler    oxide_burst_gate           |
 
 1. **混合动态微批打包对齐**：在 `CrucibleTapRecord` 预留 `alloy_grade` 字段，后续可在 `hearth_shard_merge` 按 `(epoch_version, alloy_grade, hearth_id)` 进行多合金牌号交错微批隔离归约。
 2. **灰度双代际影子回滚隔离**：在 `smelt_epoch_db` 中预留 `shadow_epoch_version` 状态位，允许主代际与影子代际并行接收同一批取样并对比梯度偏移，无需中断在线精炼调度。
-3. **自适应离群炉膛降权与增量对账快照**：在 `OxideVerdict` 中预留连续告警窗口衰减系数接口，并在 `hearth_snapshots` 支持按检查点序列号增量回放对账。
+3. **自适应离群炉膛降权与增量对账快照**：`OxideVerdict.adaptive_decay_hint` 已提供连续告警窗口衰减接口，`HearthQuarantineManager` 已落地跨批/跨重启的硬隔离与迟滞清洁确认生命周期及 `quarantine_events` 审计；后续可在此基础上把隔离时长/连续窗口反馈到梯度衰减，并在 `hearth_snapshots` 支持按检查点序列号增量回放对账。

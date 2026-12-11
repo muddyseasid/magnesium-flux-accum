@@ -4,6 +4,7 @@ from .dto import (
     BenchMetricsReport,
     FiveModeParityReport,
     ModeExecutionSnapshot,
+    QuarantineBackfillReport,
 )
 from .facade import (
     AlloyEquivProbeService,
@@ -15,5 +16,6 @@ __all__ = [
     "BenchMetricsReport",
     "FiveModeParityReport",
     "ModeExecutionSnapshot",
+    "QuarantineBackfillReport",
     "generate_synthetic_taps",
 ]

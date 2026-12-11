@@ -107,11 +107,34 @@ class TestCliAndHttpApi(unittest.TestCase):
 
         st_state, state_body = self.router.dispatch("GET", "/api/v1/smelting/state")
         self.assertEqual(st_state, 200)
-        self.assertEqual(state_body["grad_state"]["accumulated_samples"], 2)
+        # H02 exceeds the ceiling and is quarantined: only H01's sample enters
+        # the reduction, so the accumulated sample count is 1, not 2.
+        self.assertEqual(state_body["grad_state"]["accumulated_samples"], 1)
+        self.assertEqual(state_body["isolated_hearths"], ["H02"])
+        self.assertTrue(state_body["quarantine"]["alarm_active"])
+        self.assertEqual(
+            state_body["quarantine"]["effective_isolated_hearths"], ["H02"]
+        )
+        h02_decision = next(
+            d
+            for d in res1["quarantine"]["decisions"]
+            if d["hearth_id"] == "H02"
+        )
+        self.assertEqual(h02_decision["reason_code"], "oxide_limit_exceeded_isolate")
+        self.assertTrue(h02_decision["explanation"])
+        # The receipt ratio is the H01-only whole-batch reference: with a single
+        # H01 record the zero-variance scaler yields a zero gradient vector.
+        self.assertEqual(res1["grad_vector"], [0.0, 0.0, 0.0])
 
         st_audit, audit_body = self.router.dispatch("GET", "/api/v1/smelting/audit?limit=10")
         self.assertEqual(st_audit, 200)
         self.assertEqual(len(audit_body["commits"]), 1)
+        self.assertTrue(
+            any(
+                e["hearth_id"] == "H02" and e["event_type"] == "quarantine_started"
+                for e in audit_body["quarantine_events"]
+            )
+        )
 
     def test_http_rollback_endpoint_isolates_state_and_detects_conflict(self) -> None:
         self.coord.publish_epoch(1, 2.0, 40.0, 0.8, 0.06, reason="v2_deploy")

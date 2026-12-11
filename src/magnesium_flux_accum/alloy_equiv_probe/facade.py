@@ -6,16 +6,26 @@ import math
 import random
 import time
 import tracemalloc
+from dataclasses import replace
 from typing import Sequence
 
 from magnesium_flux_accum.crucible_tap_intake import CrucibleTapIntakeService, CrucibleTapRecord
 from magnesium_flux_accum.dross_assay_scaler import AssayScalerStats, DrossAssayScalerService
 from magnesium_flux_accum.hearth_shard_merge import HearthShardAccumulator, HearthShardMergeService
-from magnesium_flux_accum.oxide_burst_gate import OxideBurstGateService
+from magnesium_flux_accum.oxide_burst_gate import (
+    HearthQuarantineManager,
+    OxideBurstGateService,
+    QuarantinePolicy,
+)
 from magnesium_flux_accum.refining_grad_step import RefiningGradStepService
 from magnesium_flux_accum.smelt_epoch_db import SmeltEpochRule
 
-from .dto import BenchMetricsReport, FiveModeParityReport, ModeExecutionSnapshot
+from .dto import (
+    BenchMetricsReport,
+    FiveModeParityReport,
+    ModeExecutionSnapshot,
+    QuarantineBackfillReport,
+)
 
 
 def generate_synthetic_taps(
@@ -142,6 +152,171 @@ class AlloyEquivProbeService:
         digests_ok = all(s.merged_digest == full_snap.merged_digest for s in snapshots[1:])
         passed = max_grad <= tolerance and max_weight <= tolerance and max_mean <= tolerance and digests_ok
         return FiveModeParityReport(passed, tolerance, max_grad, max_weight, max_mean, digests_ok, snapshots)
+
+    def _run_quarantine_chunks(
+        self,
+        mode_name: str,
+        chunks: Sequence[Sequence[CrucibleTapRecord]],
+        isolated: frozenset[str],
+        rule: SmeltEpochRule,
+    ) -> ModeExecutionSnapshot:
+        """Reduce chunked records with a fixed canonical quarantine set.
+
+        Scaling moments are merged across chunks exactly like the five-mode
+        harness so chunk boundaries and arrival order cannot move the result.
+        """
+        merged_stats: AssayScalerStats | None = None
+        eligible_chunks: list[tuple[CrucibleTapRecord, ...]] = []
+        for chunk in chunks:
+            eligible = tuple(r for r in chunk if r.hearth_id not in isolated)
+            eligible_chunks.append(eligible)
+            if eligible:
+                chunk_stats = self._scaler.fit_stats(eligible)
+                merged_stats = chunk_stats if merged_stats is None else self._scaler.merge_stats(merged_stats, chunk_stats)
+        if merged_stats is None:
+            merged_stats = self._scaler.fit_stats(())
+
+        shard_maps: list[dict[str, HearthShardAccumulator]] = []
+        active_count = 0
+        for chunk, eligible in zip(chunks, eligible_chunks):
+            active_count += len(eligible)
+            if not eligible:
+                continue
+            scaled = self._scaler.transform_records(eligible, merged_stats)
+            chunk_verdict = self._gate.evaluate_batch(chunk, rule)
+            quarantine_verdict = replace(
+                chunk_verdict, isolated_hearths=tuple(sorted(isolated))
+            )
+            shard_maps.append(
+                self._merge.build_hearth_accumulators(
+                    scaled, quarantine_verdict, exclude_isolated=True
+                )
+            )
+
+        merged_accs = self._merge.merge_shard_maps(shard_maps, epoch_version=rule.epoch_version)
+        summary = self._merge.summarize(merged_accs, epoch_version=rule.epoch_version)
+        outcome = self._grad.apply_merged_summary(
+            self._grad.initial_state(rule), summary, rule
+        )
+        return ModeExecutionSnapshot(
+            mode_name,
+            active_count,
+            merged_stats.means,
+            merged_stats.stds,
+            summary.mean_grad,
+            outcome.state.flux_weights,
+            summary.merged_digest,
+        )
+
+    def run_quarantine_backfill_parity(
+        self,
+        records: Sequence[CrucibleTapRecord],
+        watermark_ms: int,
+        rule: SmeltEpochRule,
+        policy: QuarantinePolicy | None = None,
+        micro_batch_size: int = 6,
+        tolerance: float = 1e-12,
+        shuffle_seed: int = 2611,
+    ) -> QuarantineBackfillReport:
+        """Verify quarantine alarm and ratio are invariant to out-of-order backfill.
+
+        The complete canonical evidence set is evaluated once by the quarantine
+        lifecycle to obtain the reference isolated set; the same logical dataset
+        is then replayed through canonical micro-batches, shuffled chunks,
+        spike-last backfill ordering, and per-hearth shards.  Every path must
+        reproduce the whole-batch quarantine reference gradient and digest.
+        """
+        intake_res = self._intake.ingest_batch(records, watermark_ms)
+        active_all = intake_res.active_records
+
+        manager = HearthQuarantineManager(rule=rule, policy=policy)
+        qreport = manager.observe_batch(active_all, rule, observed_at_ms=watermark_ms)
+        isolated = frozenset(qreport.effective_isolated_hearths)
+
+        eligible_all = tuple(r for r in active_all if r.hearth_id not in isolated)
+        ref_stats = self._scaler.fit_stats(eligible_all)
+        ref_scaled = self._scaler.transform_records(eligible_all, ref_stats)
+        verdict_all = self._gate.evaluate_batch(active_all, rule)
+        ref_verdict = replace(verdict_all, isolated_hearths=tuple(sorted(isolated)))
+        ref_shards = self._merge.build_hearth_accumulators(
+            ref_scaled, ref_verdict, exclude_isolated=True
+        )
+        ref_summary = self._merge.summarize(ref_shards, epoch_version=rule.epoch_version)
+        ref_outcome = self._grad.apply_merged_summary(
+            self._grad.initial_state(rule), ref_summary, rule
+        )
+        reference = ModeExecutionSnapshot(
+            "quarantine_full_reference",
+            len(eligible_all),
+            ref_stats.means,
+            ref_stats.stds,
+            ref_summary.mean_grad,
+            ref_outcome.state.flux_weights,
+            ref_summary.merged_digest,
+        )
+
+        ordered = list(active_all)
+        shuffled = list(active_all)
+        random.Random(shuffle_seed).shuffle(shuffled)
+        spike_last = sorted(
+            active_all,
+            key=lambda r: (
+                0 if r.oxide_ppm <= rule.oxide_alert_ceiling else 1,
+                r.canonical_key(),
+            ),
+        )
+        hearth_buckets = self._intake.partition_by_hearth(active_all)
+
+        def _chunks(items: Sequence[CrucibleTapRecord], size: int) -> list[tuple[CrucibleTapRecord, ...]]:
+            return [tuple(items[i : i + size]) for i in range(0, len(items), size)] or [()]
+
+        topologies: list[tuple[str, Sequence[Sequence[CrucibleTapRecord]]]] = [
+            (
+                "quarantine_canonical_micro",
+                self._intake.slice_micro_batches(ordered, micro_batch_size),
+            ),
+            ("quarantine_shuffled_chunks", _chunks(shuffled, micro_batch_size + 1)),
+            ("quarantine_spike_backfill_last", _chunks(spike_last, micro_batch_size - 1)),
+            (
+                "quarantine_hearth_sharded",
+                [hearth_buckets[h] for h in reversed(sorted(hearth_buckets.keys()))],
+            ),
+            ("quarantine_single_shuffled_batch", [tuple(shuffled)]),
+        ]
+
+        snapshots = [reference]
+        for mode_name, chunks in topologies:
+            snapshots.append(
+                self._run_quarantine_chunks(mode_name, chunks, isolated, rule)
+            )
+
+        max_grad = max(
+            self._grad.max_vector_delta(reference.mean_grad, s.mean_grad) for s in snapshots[1:]
+        )
+        max_weight = max(
+            self._grad.max_vector_delta(reference.flux_weights, s.flux_weights) for s in snapshots[1:]
+        )
+        max_mean = max(
+            self._grad.max_vector_delta(reference.means, s.means) for s in snapshots[1:]
+        )
+        digests_ok = all(s.merged_digest == reference.merged_digest for s in snapshots[1:])
+        passed = (
+            max_grad <= tolerance
+            and max_weight <= tolerance
+            and max_mean <= tolerance
+            and digests_ok
+        )
+        return QuarantineBackfillReport(
+            passed=passed,
+            tolerance=tolerance,
+            isolated_hearths=tuple(sorted(isolated)),
+            reference_digest=reference.merged_digest,
+            max_grad_delta=max_grad,
+            max_weight_delta=max_weight,
+            max_mean_delta=max_mean,
+            digests_identical=digests_ok,
+            scenarios=tuple(snapshots),
+        )
 
     def _measure_streaming_peak(
         self, total_items: int, batch_count: int, rule: SmeltEpochRule

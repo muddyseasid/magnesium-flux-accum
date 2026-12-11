@@ -4,7 +4,15 @@ from .coordinator import SmeltingCoordinator
 from .crucible_tap_intake import CrucibleTapIntakeService, CrucibleTapRecord
 from .dross_assay_scaler import DrossAssayScalerService
 from .hearth_shard_merge import HearthShardMergeService
-from .oxide_burst_gate import OxideBurstGateService
+from .oxide_burst_gate import (
+    HearthQuarantineManager,
+    HearthQuarantineService,
+    HearthQuarantineState,
+    OxideBurstGateService,
+    QuarantineDecision,
+    QuarantinePolicy,
+    QuarantineReport,
+)
 from .refining_grad_step import RefiningGradStepService
 from .smelt_epoch_db import SmeltEpochDbService, SmeltEpochRule
 from .alloy_equiv_probe import AlloyEquivProbeService, generate_synthetic_taps
@@ -14,8 +22,14 @@ __all__ = [
     "CrucibleTapIntakeService",
     "CrucibleTapRecord",
     "DrossAssayScalerService",
+    "HearthQuarantineManager",
+    "HearthQuarantineService",
+    "HearthQuarantineState",
     "HearthShardMergeService",
     "OxideBurstGateService",
+    "QuarantineDecision",
+    "QuarantinePolicy",
+    "QuarantineReport",
     "RefiningGradStepService",
     "SmeltEpochDbService",
     "SmeltEpochRule",

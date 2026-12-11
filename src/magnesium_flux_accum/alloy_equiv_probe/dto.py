@@ -88,3 +88,33 @@ class BenchMetricsReport:
             "scaling_ratio": round(self.scaling_ratio, 3),
             "linear_memory_ok": self.linear_memory_ok,
         }
+
+
+@dataclass(frozen=True)
+class QuarantineBackfillReport:
+    """Order/backfill equivalence report for quarantine-aware whole-batch parity."""
+
+    passed: bool
+    tolerance: float
+    isolated_hearths: tuple[str, ...]
+    reference_digest: str
+    max_grad_delta: float
+    max_weight_delta: float
+    max_mean_delta: float
+    digests_identical: bool
+    scenarios: tuple[ModeExecutionSnapshot, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize backfill parity report into JSON-compatible primitives."""
+        return {
+            "passed": self.passed,
+            "tolerance": self.tolerance,
+            "isolated_hearths": list(self.isolated_hearths),
+            "reference_digest": self.reference_digest,
+            "max_grad_delta": self.max_grad_delta,
+            "max_weight_delta": self.max_weight_delta,
+            "max_mean_delta": self.max_mean_delta,
+            "digests_identical": self.digests_identical,
+            "scenarios_checked": [s.mode_name for s in self.scenarios],
+            "scenarios": [s.to_dict() for s in self.scenarios],
+        }

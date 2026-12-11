@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from typing import Any
 
@@ -95,6 +96,49 @@ class HearthSnapshotRecord:
 
 
 @dataclass(frozen=True)
+class QuarantineEventRecord:
+    """Audit event for a hearth quarantine transition or re-affirmation."""
+
+    event_id: int
+    epoch_version: int
+    hearth_id: str
+    event_type: str
+    reason_code: str
+    oxide_ppm: float | None
+    peak_oxide_ppm: float
+    clean_streak: int
+    clean_required: int
+    commit_key: str
+    watermark_ms: int
+    detail_json: str
+    created_at_ms: int
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize quarantine event into a JSON-compatible dictionary."""
+        detail: Any = None
+        if self.detail_json:
+            try:
+                detail = json.loads(self.detail_json)
+            except (ValueError, TypeError):
+                detail = self.detail_json
+        return {
+            "event_id": self.event_id,
+            "epoch_version": self.epoch_version,
+            "hearth_id": self.hearth_id,
+            "event_type": self.event_type,
+            "reason_code": self.reason_code,
+            "oxide_ppm": self.oxide_ppm,
+            "peak_oxide_ppm": self.peak_oxide_ppm,
+            "clean_streak": self.clean_streak,
+            "clean_required": self.clean_required,
+            "commit_key": self.commit_key,
+            "watermark_ms": self.watermark_ms,
+            "detail": detail,
+            "created_at_ms": self.created_at_ms,
+        }
+
+
+@dataclass(frozen=True)
 class AuditTrailView:
     """Combined audit view over epochs, batch commits, retractions, and snapshots."""
 
@@ -102,3 +146,5 @@ class AuditTrailView:
     epoch_history: tuple[SmeltEpochRule, ...]
     commits: tuple[TapCommitReceipt, ...]
     snapshots: tuple[HearthSnapshotRecord, ...]
+    quarantine_events: tuple[QuarantineEventRecord, ...] = ()
+    quarantine_states: tuple[dict[str, Any], ...] = ()

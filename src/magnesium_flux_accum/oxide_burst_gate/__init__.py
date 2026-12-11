@@ -1,19 +1,51 @@
-"""Oxide inclusion burst gating, overflow-safe normalized weighting, and hearth isolation."""
+"""Oxide inclusion burst detection, overflow-safe weighting, and hearth isolation."""
 
 from .dto import (
+    QUARANTINE_ACTIVE,
+    QUARANTINE_QUARANTINED,
+    REASON_ALERT_ISOLATED,
+    REASON_ALERT_REAFFIRMED,
+    REASON_CLEAN_PROGRESS,
+    REASON_EMPTY_BATCH,
+    REASON_HEARTH_ABSENT,
+    REASON_NORMAL,
+    REASON_RECOVERY_BAND_HOLD,
+    REASON_RELEASED,
     HearthOxideStatus,
+    HearthQuarantineState,
     OxideGateVerdict,
+    QuarantineDecision,
+    QuarantineReport,
 )
 from .facade import (
+    HearthQuarantineManager,
+    HearthQuarantineService,
     OxideBurstGateService,
+    QuarantinePolicy,
     compute_stable_normalized_weights,
     stable_logistic_weight,
 )
 
 __all__ = [
     "HearthOxideStatus",
+    "HearthQuarantineManager",
+    "HearthQuarantineService",
+    "HearthQuarantineState",
     "OxideBurstGateService",
     "OxideGateVerdict",
+    "QuarantineDecision",
+    "QuarantinePolicy",
+    "QuarantineReport",
+    "QUARANTINE_ACTIVE",
+    "QUARANTINE_QUARANTINED",
+    "REASON_ALERT_ISOLATED",
+    "REASON_ALERT_REAFFIRMED",
+    "REASON_CLEAN_PROGRESS",
+    "REASON_EMPTY_BATCH",
+    "REASON_HEARTH_ABSENT",
+    "REASON_NORMAL",
+    "REASON_RECOVERY_BAND_HOLD",
+    "REASON_RELEASED",
     "compute_stable_normalized_weights",
     "stable_logistic_weight",
 ]
